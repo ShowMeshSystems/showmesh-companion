@@ -32,6 +32,22 @@ interface CrashReportStatus {
   lastError: string | null;
 }
 
+type StatusReportState =
+  | "not-configured"
+  | "connecting"
+  | "reporting"
+  | "token-rejected"
+  | "not-supported"
+  | "refused"
+  | "coordinator-error"
+  | "coordinator-unreachable";
+
+interface StatusReport {
+  state: StatusReportState;
+  reason: string;
+  lastReceivedAtMs: number | null;
+}
+
 interface AudioInputDevice {
   id: string;
   name: string;
@@ -67,7 +83,16 @@ interface TimecodeStatus {
   frame: ObservedFrame | null;
   frameAgeMs: number | null;
   detectedFrameRate: string | null;
-  frameRateComparison: "match" | "mismatch" | "unknown-expected-unobserved";
+  frameRateComparison:
+    | "match"
+    | "mismatch"
+    | "unknown-expected-unobserved"
+    | "unknown-expected-not-set"
+    | "unknown-expected-unreadable"
+    | "unknown-expected-unrecognized"
+    | "unknown-no-timecode"
+    | "unknown-observed-rate";
+  frameRateText: string;
 }
 
 interface Snapshot {
@@ -94,6 +119,7 @@ interface Snapshot {
   settingsNotice: string | null;
   coordinatorTokenSet: boolean;
   crashReports: CrashReportStatus;
+  statusReport: StatusReport;
 }
 
 function requireAppRoot(): HTMLElement {
@@ -175,6 +201,7 @@ function render(): void {
       <div><span>Process monitor</span><strong>${escapeHtml(snapshot.supervisor.state)}</strong></div>
       <div><span>LTC</span><strong id="status-timecode-state">${escapeHtml(snapshot.timecode.state)}</strong></div>
       <div><span>Coordinator</span><strong>${escapeHtml(coordinatorLabel(snapshot.coordinator.state))}</strong></div>
+      <div><span>Status reports</span><strong id="status-report-label">${escapeHtml(statusReportLabel(snapshot.statusReport.state))}</strong></div>
       <div><span>Crash reports</span><strong>${escapeHtml(crashReportLabel(snapshot.crashReports.state))}</strong></div>
       <p>${escapeHtml(snapshot.armingReason)} ${escapeHtml(snapshot.coordinator.reason)}</p>
     </section>
@@ -187,8 +214,9 @@ function render(): void {
           <label><span>Coordinator address</span><input name="coordinatorUrl" type="url" placeholder="http://showmesh.local:8080" value="${escapeHtml(settings.coordinatorUrl)}" /></label>
           <label><span>Coordinator token</span><input name="coordinatorToken" type="password" autocomplete="off" spellcheck="false" placeholder="${snapshot.coordinatorTokenSet ? "A token is saved. Leave blank to keep it." : "Paste a companion token"}" value="${escapeHtml(settings.coordinatorToken)}" /></label>
         </div>
-        ${snapshot.coordinatorTokenSet ? `<label class="check"><input name="clearCoordinatorToken" type="checkbox" ${clearTokenDraft ? "checked" : ""}/><span><strong>Remove the saved token</strong><small>The companion stops sending crash reports until a new token is saved.</small></span></label>` : ""}
-        <p class="module-notice">The token is used only to send crash reports. Issue one on the coordinator with the companion role. It is saved on this computer and is never shown again here.</p>
+        ${snapshot.coordinatorTokenSet ? `<label class="check"><input name="clearCoordinatorToken" type="checkbox" ${clearTokenDraft ? "checked" : ""}/><span><strong>Remove the saved token</strong><small>The companion stops reporting its status and sending crash reports until a new token is saved.</small></span></label>` : ""}
+        <p class="module-notice">The token is used only to report this app's status and to send crash reports. Issue one on the coordinator with the companion role. It is saved on this computer and is never shown again here.</p>
+        <p class="module-notice"><strong>Status reports:</strong> <span id="status-report-reason">${escapeHtml(snapshot.statusReport.reason)}</span> Last received: <span id="status-report-received">${escapeHtml(formatReceivedAt(snapshot.statusReport.lastReceivedAtMs))}</span></p>
         <label class="check"><input name="launchAtLogin" type="checkbox" ${settings.launchAtLogin ? "checked" : ""}/><span><strong>Open at login</strong><small>This preference is saved, but the application does not register itself with the operating system yet.</small></span></label>
       </section>
 
@@ -246,7 +274,7 @@ function render(): void {
       </section>
 
       <section class="section capability-section">
-        <div class="section-heading"><div><p class="eyebrow">Configuration preview</p><h2>Capability candidates</h2></div><p>These are not advertised. A successful runtime probe and controller connection will be required first.</p></div>
+        <div class="section-heading"><div><p class="eyebrow">Configuration preview</p><h2>Capability candidates</h2></div><p>The status report lists each of these only after it was seen working on this computer.</p></div>
         <ul class="capabilities">${capabilities}</ul>
       </section>
 
@@ -336,6 +364,23 @@ function crashReportLabel(state: CrashReportState): string {
   }
 }
 
+function statusReportLabel(state: StatusReportState): string {
+  switch (state) {
+    case "not-configured": return "Not configured";
+    case "connecting": return "Connecting";
+    case "reporting": return "Reporting";
+    case "token-rejected": return "Token rejected";
+    case "not-supported": return "Not supported";
+    case "refused": return "Refused";
+    case "coordinator-error": return "Coordinator error";
+    case "coordinator-unreachable": return "Coordinator unreachable";
+  }
+}
+
+function formatReceivedAt(ms: number | null): string {
+  return ms === null ? "Never" : new Date(ms).toLocaleString();
+}
+
 function policyOption(value: ArmingPolicy, label: string, selected: ArmingPolicy): string {
   return `<label><input type="radio" name="armingPolicy" value="${value}" ${value === selected ? "checked" : ""}/><span>${label}</span></label>`;
 }
@@ -381,6 +426,7 @@ function timecodeLive(status: Snapshot["timecode"]): string {
         <div><dt>Input level</dt><dd id="tc-level">${formatLevel(status.level)}</dd></div>
       </dl>
       <p class="module-notice" id="tc-reason">${escapeHtml(status.reason)}</p>
+      <p class="module-notice">Rate compared with the show. <span id="tc-comparison">${escapeHtml(status.frameRateText)}</span></p>
       <p class="timecode-caveat">This is timecode received by this computer. It is not evidence that Resolume, or any other consumer, received or followed it.</p>
     </div>`;
 }
@@ -403,7 +449,16 @@ function updateTimecodeLive(status: TimecodeStatus): void {
   setText("#tc-age", formatAge(status.frameAgeMs));
   setText("#tc-level", formatLevel(status.level));
   setText("#tc-reason", status.reason);
+  setText("#tc-comparison", status.frameRateText);
   setText("#status-timecode-state", status.state);
+}
+
+// Sent after every report, so like the timecode tick it must never call render().
+function updateStatusReport(report: StatusReport): void {
+  if (snapshot) snapshot.statusReport = report;
+  setText("#status-report-label", statusReportLabel(report.state));
+  setText("#status-report-reason", report.reason);
+  setText("#status-report-received", formatReceivedAt(report.lastReceivedAtMs));
 }
 
 async function load(): Promise<void> {
@@ -490,4 +545,5 @@ document.addEventListener("visibilitychange", () => {
 void load();
 void loadAudioDevices();
 void listen<TimecodeStatus>("timecode-status", (event) => updateTimecodeLive(event.payload));
+void listen<StatusReport>("status-report", (event) => updateStatusReport(event.payload));
 void listen<Snapshot>("app-snapshot", (event) => adoptSnapshot(event.payload));

@@ -14,11 +14,13 @@ Every module described below is implemented and covered by unit tests. None of i
 - **LTC observation.** A capture thread opens the configured audio input, decodes LTC from the configured channel, and reports the observed frame, the detected frame rate, the input level, and how long ago the last frame decoded. This is evidence that this computer received timecode. It is never evidence that Resolume or any other consumer received or followed it.
 - **Crash reports (macOS).** Every 30 seconds a thread looks in `~/Library/Logs/DiagnosticReports` and its `Retired` folder for Resolume Arena crash reports (`.ips` and `.crash` files named after the Arena executable) and sends each new one to the coordinator. Each report is sent once: the content hashes the coordinator accepted or refused are kept in `crash-reports.json` in the application config directory. Files over 4 MB are not sent. On Windows and Linux the module reports that it is not available.
 
-Each configured module contributes a capability candidate (`process.supervise` or `timecode.ltc.observe`). Candidates are not advertised anywhere yet. The only thing the companion sends to the coordinator is crash reports.
+- **Status reports.** With a coordinator address and token set, the companion reports its own status to the coordinator: whether it is armed, what supervision observes, and what timecode it reads. The answer carries the show's timecode rate, which the companion compares with the rate it detects.
+
+Each configured module contributes a capability candidate (`process.supervise` or `timecode.ltc.observe`). A status report lists a candidate only after the module was seen working on this computer.
 
 ## Using it
 
-The tray icon is the primary surface. The application has no dock icon on macOS (it runs under the `Accessory` activation policy) and hides rather than quits when the settings window is closed. The tray menu shows live status lines (arming state, coordinator connection, Resolume supervision, LTC observation, crash reports) and offers:
+The tray icon is the primary surface. The application has no dock icon on macOS (it runs under the `Accessory` activation policy) and hides rather than quits when the settings window is closed. The tray menu shows live status lines (arming state, coordinator connection, Resolume supervision, LTC observation, LTC rate comparison, status reports, crash reports) and offers:
 
 - Open settings.
 - Arm until the night ends, Disarm until the next night, Clear override.
@@ -32,7 +34,8 @@ The settings window is where everything is configured. There is no configuration
 - Arming policy: Follow Show Night, Always armed, or Always disarmed.
 - Resolume supervision: on or off, plus the path to the Resolume Arena application.
 - LTC observation: on or off, plus the audio input device and the channel carrying LTC. The device list is refreshed every 2 seconds and can be refreshed on demand.
-- A live timecode readout at 10 Hz, with lock state, detected frame rate, drop-frame flag, frame age, and input level.
+- A live timecode readout at 10 Hz, with lock state, detected frame rate, drop-frame flag, frame age, input level, and how the rate compares with the show's.
+- Status reports: whether the coordinator receives them, why not, and when it last did.
 - Crash reports: on or off (on by default), with the number sent, when the last one was sent, and the last problem.
 
 Settings are validated when they are saved and again when they are loaded. A settings file that cannot be parsed, or that parses but holds unusable values, is kept aside as `settings.json.invalid`, and the application loads the previous saved generation if there is one, or defaults if there is not. The window says which happened.
@@ -45,15 +48,25 @@ With a coordinator address set, the companion reads `GET /api/v1/night/session` 
 
 If the coordinator stops answering after it has answered once, the companion keeps the last Show Night state it observed and says it is holding. A coordinator outage in the middle of a night therefore leaves Resolume supervision armed. The hold ends when the coordinator answers again, when an operator sets an override, or when the address is changed. A coordinator that has never answered leaves the night unknown, which is disarmed. The held state is not saved, so a companion restart during an outage starts from unknown.
 
+## Reporting status
+
+The companion sends its status to `POST /api/v1/companion-status` every few seconds, at the interval the coordinator states (5 seconds today), and within about a second of a change. It uses the same token as crash reports. There is no switch: remove the token to stop it. Once the coordinator hears nothing for 15 seconds it shows the companion as not reporting, so quitting sends nothing.
+
+Each answer carries the show's timecode rate. The tray and the settings window then say `Match`, `Mismatch`, or `Cannot compare` with the reason, such as no rate being set for the show or no timecode being read here. The show's timecode is non-drop, so 29.97 drop-frame does not match a show rate of 29.97.
+
+If reports stop getting through, the last rate the coordinator gave stays in use, marked `(last known)`. A new address or a removed token forgets it.
+
+If the coordinator cannot be reached, the companion keeps trying at the same interval and sends only its newest status. A rejected token, a refused status, and an older coordinator that does not support status reports are each shown, and tried again once a minute or as soon as the address, token, or companion name changes. Crash reports do not depend on any of this.
+
+Give each companion its own token. Two computers sharing a token and a companion name replace each other's status.
+
 ## Sending crash reports
 
-Crash reports go to `POST /api/v1/companion-reports` on the coordinator, which needs a token. Issue one on the coordinator for a machine principal with the `companion` role, which can send reports and nothing else, then paste it into the Coordinator token field. Uploading needs a coordinator address, a token, and the Crash reports switch on; with any of those missing the module says which.
+Crash reports go to `POST /api/v1/companion-reports` on the coordinator, which needs a token. Issue one on the coordinator for a machine principal with the `companion` role, which can send this companion's reports and nothing else, then paste it into the Coordinator token field. Uploading needs a coordinator address, a token, and the Crash reports switch on; with any of those missing the module says which.
 
 The token is saved in `settings.json`, which is written readable only by the current user. It is never sent to the settings window: the window only learns whether one is saved, and leaving the field blank keeps the saved token. To remove it, tick Remove the saved token and save.
 
 Uploads are retried on the next scan when the coordinator cannot be reached. A token the coordinator rejects stops the scan and is reported until a new one is saved. A report the coordinator refuses as invalid or too large is not sent again.
-
-Apart from crash reports, the companion does not report to the coordinator. ShowMesh cannot see whether the companion is running.
 
 ## Development
 

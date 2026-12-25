@@ -55,6 +55,24 @@ Run on either platform against a real coordinator, with the policy set to Follow
 | C5 | Arm until the night ends from the tray, then end the night on the coordinator. | The override clears when the night reaches stopped or inactive, and supervision disarms. |
 | C6 | Enter an address where nothing is listening. | The companion reports it cannot reach the coordinator, Show Night stays unknown, and supervision is disarmed. |
 
+## Status reports
+
+Run on either platform, against a real coordinator that serves `POST /api/v1/companion-status`, with a token issued for a machine principal holding the `companion` role.
+
+| # | Check | Pass condition |
+| --- | --- | --- |
+| S1 | Save the coordinator address and token. Run `showmeshctl companion list` on the coordinator. | Within a few seconds the tray and settings window say the coordinator receives the status, and the list shows this companion as reporting with the same arming, Resolume, and timecode states as the window. |
+| S2 | Change an override from the tray, then quit Resolume while disarmed. | Each change reaches the coordinator within a few seconds. |
+| S3 | Feed LTC at the show's rate, then at a different rate, then stop it. | The tray and window say match, then mismatch, then that no timecode is being read. The coordinator agrees each time. |
+| S4 | Set the show's rate to 29.97 and feed 29.97 non-drop, then 29.97 drop. | Match, then mismatch. |
+| S5 | **Risk: coordinator loss.** With LTC locked and Resolume running, unplug the coordinator's network for two minutes. Quit Resolume while armed. | The window says the coordinator does not answer, and the rate is marked last known. Resolume is relaunched as usual, timecode stays locked, and the window stays responsive. |
+| S6 | Bring the coordinator back. | Reporting resumes within about 10 seconds and the last known mark disappears. |
+| S7 | Revoke the token, then paste a new one and save. | The companion says the token was rejected, and the coordinator log shows about one attempt a minute. The new token is used at once. |
+| S8 | Point the companion at a coordinator without this route. | The companion says the coordinator does not support this yet. Show Night and crash reports still work. |
+| S9 | Change the coordinator address to one that does not answer. | The old show rate is gone at once: the window says the coordinator has not given a rate. |
+| S10 | Quit the companion from the tray while the coordinator is unplugged. | It closes at once. After 15 seconds without reports the coordinator shows it as not reporting. |
+| S11 | Keep typing in the settings form for 30 seconds while status reports are being sent. | Focus and typed text are never lost. |
+
 ## Crash reports
 
 Run on macOS 11 and a current macOS, against a real coordinator that serves `POST /api/v1/companion-reports`, with a token issued for a machine principal holding the `companion` role.
@@ -105,6 +123,4 @@ Per AGENTS.md, platform support cannot be claimed from compilation. Each row is 
 
 ## Known gaps that no check here can close
 
-- The companion does not report to the coordinator. ShowMesh cannot show its state.
-- The expected LTC frame rate is unobserved, because the coordinator only serves the show's configured rate to a `config:write` credential. Frame rate comparison therefore never reports a mismatch.
-- Capability candidates are derived but never advertised.
+- A status report says what this computer observed. It cannot show that Resolume works, or that Resolume received the timecode.

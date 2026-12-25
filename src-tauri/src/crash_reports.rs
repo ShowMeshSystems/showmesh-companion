@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::coordinator::{self, AnswerClass};
+
 pub const SCAN_INTERVAL: Duration = Duration::from_secs(30);
 pub const MAX_CONTENT_BYTES: u64 = 4 * 1024 * 1024;
 const UPLOADS_PER_SCAN: usize = 5;
@@ -78,35 +80,13 @@ pub struct Report<'a> {
 /// Classifies a coordinator answer per the upload contract: accepted and refused
 /// files are never sent again, everything else is retried on a later scan.
 pub fn classify_status(code: u16) -> UploadOutcome {
-    match code {
-        200 | 201 => UploadOutcome::Accepted,
-        400 => UploadOutcome::Refused("the coordinator refused it as invalid".into()),
-        413 => UploadOutcome::Refused("the coordinator refused it as too large".into()),
-        401 | 403 => UploadOutcome::TokenRejected,
-        other => UploadOutcome::Retry(format!("the coordinator answered HTTP {other}")),
-    }
-}
-
-/// Maps a companion name onto the contract's `[A-Za-z0-9._-]{1,64}`.
-pub fn normalize_companion_id(name: &str) -> String {
-    let mut id = String::new();
-    for character in name.trim().chars() {
-        let mapped = if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-            character
-        } else {
-            '-'
-        };
-        if mapped == '-' && id.ends_with('-') {
-            continue;
+    match coordinator::classify_answer(code) {
+        AnswerClass::Accepted => UploadOutcome::Accepted,
+        AnswerClass::Refused(why) => UploadOutcome::Refused(why.into()),
+        AnswerClass::TokenRejected => UploadOutcome::TokenRejected,
+        AnswerClass::Other(code) => {
+            UploadOutcome::Retry(format!("the coordinator answered HTTP {code}"))
         }
-        id.push(mapped);
-    }
-    let id: String = id.trim_matches('-').chars().take(64).collect();
-    let id = id.trim_end_matches('-').to_string();
-    if id.is_empty() {
-        "companion".into()
-    } else {
-        id
     }
 }
 
@@ -520,19 +500,10 @@ pub fn upload(
         "contentSha256": report.sha256,
         "content": report.content,
     });
-    let result = agent
-        .post(&format!("{base_url}{REPORTS_PATH}"))
-        .set("Authorization", &format!("Bearer {token}"))
-        .send_json(body);
-    match result {
+    let request = agent.post(&format!("{base_url}{REPORTS_PATH}"));
+    match coordinator::send_with_token(request, token, body) {
         Ok(response) => classify_status(response.status()),
-        Err(ureq::Error::Status(code, _)) => classify_status(code),
-        Err(ureq::Error::Transport(transport)) => UploadOutcome::Retry(
-            transport
-                .message()
-                .map(str::to_string)
-                .unwrap_or_else(|| transport.kind().to_string()),
-        ),
+        Err(error) => UploadOutcome::Retry(error),
     }
 }
 
@@ -589,19 +560,6 @@ mod tests {
             executable_prefix(r"C:\Program Files\Resolume Arena\Arena.exe"),
             "Arena"
         );
-    }
-
-    #[test]
-    fn companion_names_map_onto_the_contract_character_set() {
-        assert_eq!(
-            normalize_companion_id("ShowMesh Companion"),
-            "ShowMesh-Companion"
-        );
-        assert_eq!(normalize_companion_id("  Booth / Mac #2  "), "Booth-Mac-2");
-        assert_eq!(normalize_companion_id("render.node_01"), "render.node_01");
-        assert_eq!(normalize_companion_id("###"), "companion");
-        assert_eq!(normalize_companion_id(&"x".repeat(80)).len(), 64);
-        assert_eq!(normalize_companion_id("Café"), "Caf");
     }
 
     #[test]

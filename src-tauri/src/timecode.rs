@@ -56,6 +56,7 @@ pub struct TimecodeStatus {
     pub frame_age_ms: Option<u64>,
     pub detected_frame_rate: Option<LtcFrameRate>,
     pub frame_rate_comparison: FrameRateComparison,
+    pub frame_rate_text: String,
 }
 
 impl TimecodeStatus {
@@ -69,7 +70,33 @@ impl TimecodeStatus {
             frame_age_ms: None,
             detected_frame_rate: None,
             frame_rate_comparison: FrameRateComparison::UnknownExpectedUnobserved,
+            frame_rate_text: String::new(),
         }
+        .with_expected_rate(ExpectedFrameRate::Unobserved)
+    }
+
+    /// Compares only a rate read from current timecode, so a rate detected
+    /// before the lock was lost never counts as a match or a mismatch.
+    pub fn with_expected_rate(mut self, expected: ExpectedFrameRate) -> Self {
+        let current = match self.state {
+            TimecodeState::Locked => self.detected_frame_rate,
+            _ => None,
+        };
+        self.frame_rate_comparison = match current {
+            Some(rate) => compare_frame_rate(rate, expected),
+            None => match expected {
+                ExpectedFrameRate::Known(_) | ExpectedFrameRate::LastKnown(_) => {
+                    if self.state == TimecodeState::Locked {
+                        FrameRateComparison::UnknownObservedRate
+                    } else {
+                        FrameRateComparison::UnknownNoTimecode
+                    }
+                }
+                unknown => unknown_expected(unknown),
+            },
+        };
+        self.frame_rate_text = comparison_text(self.frame_rate_comparison, current, expected);
+        self
     }
 
     pub fn not_started() -> Self {
@@ -152,10 +179,6 @@ impl TimecodeStatus {
             now_ms,
         );
         let detected_frame_rate = map_frame_rate(observation.detected_rate);
-        let frame_rate_comparison = match detected_frame_rate {
-            Some(rate) => compare_frame_rate(rate, ExpectedFrameRate::Unobserved),
-            None => FrameRateComparison::UnknownExpectedUnobserved,
-        };
         let frame = observation.last_frame.map(ObservedFrame::from);
         let frame_age_ms = observation
             .last_frame_at_ms
@@ -189,14 +212,11 @@ impl TimecodeStatus {
         let operational = matches!(state, TimecodeState::Locked);
 
         Self {
-            state,
-            reason,
-            operational,
             level,
             frame,
             frame_age_ms,
             detected_frame_rate,
-            frame_rate_comparison,
+            ..Self::base(state, reason, operational)
         }
     }
 
@@ -269,12 +289,29 @@ pub enum LtcFrameRate {
     Fps30,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+impl LtcFrameRate {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fps24 => "24",
+            Self::Fps25 => "25",
+            Self::Fps29_97Df => "29.97 drop",
+            Self::Fps29_97Ndf => "29.97 non-drop",
+            Self::Fps30 => "30",
+        }
+    }
+}
+
+/// What the coordinator has said about the show's rate. `LastKnown` is a rate
+/// it gave before it stopped answering.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ExpectedFrameRate {
+    #[default]
     Unobserved,
-    #[allow(dead_code)]
+    NotSet,
+    Unreadable,
+    Unrecognized,
     Known(LtcFrameRate),
+    LastKnown(LtcFrameRate),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -283,6 +320,55 @@ pub enum FrameRateComparison {
     Match,
     Mismatch,
     UnknownExpectedUnobserved,
+    UnknownExpectedNotSet,
+    UnknownExpectedUnreadable,
+    UnknownExpectedUnrecognized,
+    UnknownNoTimecode,
+    UnknownObservedRate,
+}
+
+fn unknown_expected(expected: ExpectedFrameRate) -> FrameRateComparison {
+    match expected {
+        ExpectedFrameRate::NotSet => FrameRateComparison::UnknownExpectedNotSet,
+        ExpectedFrameRate::Unreadable => FrameRateComparison::UnknownExpectedUnreadable,
+        ExpectedFrameRate::Unrecognized => FrameRateComparison::UnknownExpectedUnrecognized,
+        ExpectedFrameRate::Unobserved
+        | ExpectedFrameRate::Known(_)
+        | ExpectedFrameRate::LastKnown(_) => FrameRateComparison::UnknownExpectedUnobserved,
+    }
+}
+
+/// One line for both the tray and the window, short enough for the tray.
+fn comparison_text(
+    comparison: FrameRateComparison,
+    observed: Option<LtcFrameRate>,
+    expected: ExpectedFrameRate,
+) -> String {
+    let here = observed.map_or("unknown", LtcFrameRate::label);
+    let (show, note) = match expected {
+        ExpectedFrameRate::Known(rate) => (rate.label(), ""),
+        ExpectedFrameRate::LastKnown(rate) => (rate.label(), " (last known)"),
+        _ => ("unknown", ""),
+    };
+    let why = match comparison {
+        FrameRateComparison::Match => return format!("Match: {here} here and in the show{note}"),
+        FrameRateComparison::Mismatch => {
+            return format!("Mismatch: {here} here, show is {show}{note}");
+        }
+        FrameRateComparison::UnknownExpectedUnobserved => {
+            "the coordinator has not given the show's rate"
+        }
+        FrameRateComparison::UnknownExpectedNotSet => "no timecode rate is set for the show",
+        FrameRateComparison::UnknownExpectedUnreadable => {
+            "the coordinator could not read the show's rate"
+        }
+        FrameRateComparison::UnknownExpectedUnrecognized => {
+            "this app does not know the show's rate setting"
+        }
+        FrameRateComparison::UnknownNoTimecode => "no timecode is being read here",
+        FrameRateComparison::UnknownObservedRate => "the rate read here is not recognized yet",
+    };
+    format!("Cannot compare: {why}")
 }
 
 pub fn compare_frame_rate(
@@ -290,14 +376,14 @@ pub fn compare_frame_rate(
     expected: ExpectedFrameRate,
 ) -> FrameRateComparison {
     match expected {
-        ExpectedFrameRate::Unobserved => FrameRateComparison::UnknownExpectedUnobserved,
-        ExpectedFrameRate::Known(rate) => {
+        ExpectedFrameRate::Known(rate) | ExpectedFrameRate::LastKnown(rate) => {
             if rate == observed {
                 FrameRateComparison::Match
             } else {
                 FrameRateComparison::Mismatch
             }
         }
+        unknown => unknown_expected(unknown),
     }
 }
 
@@ -353,6 +439,84 @@ mod tests {
                 FrameRateComparison::UnknownExpectedUnobserved
             );
         }
+    }
+
+    fn reading(state: TimecodeState, rate: Option<LtcFrameRate>) -> TimecodeStatus {
+        TimecodeStatus {
+            detected_frame_rate: rate,
+            ..TimecodeStatus::base(state, String::new(), state == TimecodeState::Locked)
+        }
+    }
+
+    #[test]
+    fn each_expected_rate_gives_its_own_result_and_text() {
+        use ExpectedFrameRate as Expected;
+        let locked = || reading(TimecodeState::Locked, Some(LtcFrameRate::Fps29_97Df));
+        for (expected, comparison, text) in [
+            (
+                Expected::Known(LtcFrameRate::Fps29_97Df),
+                FrameRateComparison::Match,
+                "Match: 29.97 drop here and in the show",
+            ),
+            (
+                Expected::Known(LtcFrameRate::Fps29_97Ndf),
+                FrameRateComparison::Mismatch,
+                "Mismatch: 29.97 drop here, show is 29.97 non-drop",
+            ),
+            (
+                Expected::LastKnown(LtcFrameRate::Fps29_97Ndf),
+                FrameRateComparison::Mismatch,
+                "Mismatch: 29.97 drop here, show is 29.97 non-drop (last known)",
+            ),
+            (
+                Expected::Unobserved,
+                FrameRateComparison::UnknownExpectedUnobserved,
+                "Cannot compare: the coordinator has not given the show's rate",
+            ),
+            (
+                Expected::NotSet,
+                FrameRateComparison::UnknownExpectedNotSet,
+                "Cannot compare: no timecode rate is set for the show",
+            ),
+            (
+                Expected::Unreadable,
+                FrameRateComparison::UnknownExpectedUnreadable,
+                "Cannot compare: the coordinator could not read the show's rate",
+            ),
+            (
+                Expected::Unrecognized,
+                FrameRateComparison::UnknownExpectedUnrecognized,
+                "Cannot compare: this app does not know the show's rate setting",
+            ),
+        ] {
+            let status = locked().with_expected_rate(expected);
+            assert_eq!(status.frame_rate_comparison, comparison);
+            assert_eq!(status.frame_rate_text, text);
+            let line = format!("LTC rate: {text}");
+            assert_eq!(crate::menu_line("LTC rate", text), line, "cut in the tray");
+        }
+    }
+
+    #[test]
+    fn a_rate_detected_before_the_lock_was_lost_is_not_compared() {
+        let known = ExpectedFrameRate::Known(LtcFrameRate::Fps30);
+        for state in [
+            TimecodeState::NoLock,
+            TimecodeState::NoAudio,
+            TimecodeState::DecodeFailed,
+        ] {
+            let status = reading(state, Some(LtcFrameRate::Fps25)).with_expected_rate(known);
+            assert_eq!(
+                status.frame_rate_comparison,
+                FrameRateComparison::UnknownNoTimecode
+            );
+        }
+        assert_eq!(
+            reading(TimecodeState::Locked, None)
+                .with_expected_rate(known)
+                .frame_rate_comparison,
+            FrameRateComparison::UnknownObservedRate
+        );
     }
 
     fn test_device(id: &str, channels: Option<u16>) -> AudioInputDevice {
