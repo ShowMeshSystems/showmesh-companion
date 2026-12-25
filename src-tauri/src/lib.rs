@@ -4,6 +4,7 @@ mod capabilities;
 mod capture;
 mod coordinator;
 mod crash_reports;
+mod locks;
 #[allow(dead_code)]
 mod ltc;
 mod settings;
@@ -13,7 +14,7 @@ mod supervisor;
 mod timecode;
 mod tray;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arming::{ArmingOverride, NightSessionState};
@@ -21,13 +22,15 @@ use audio_devices::AudioInputDevice;
 use capture::{CaptureManager, CaptureTarget};
 use coordinator::{CoordinatorLink, CoordinatorStatus};
 use crash_reports::{CrashReportStatus, CrashReporter, UploadConfig};
+use locks::Mutex;
 use serde::Serialize;
 use settings::{AppSettings, Secret, SettingsStore, TimecodeSettings};
 use state::StateStore;
 use status_report::{StatusReport, StatusReporter, Target};
 use supervisor::{SupervisionState, SupervisorStatus};
 use sysinfo::System;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::MenuItem;
+use tauri::{AppHandle, Emitter, Manager, State, Wry};
 use timecode::TimecodeStatus;
 
 const SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -39,6 +42,9 @@ const TIMECODE_STATUS_EVENT: &str = "timecode-status";
 const SNAPSHOT_EVENT: &str = "app-snapshot";
 const STATUS_REPORT_EVENT: &str = "status-report";
 const CRASH_REPORT_FIRST_SCAN_DELAY: Duration = Duration::from_secs(5);
+
+/// Picks one line of the tray menu.
+type TrayItem = fn(&tray::TrayHandles) -> &MenuItem<Wry>;
 
 struct AppState {
     settings: Mutex<AppSettings>,
@@ -200,39 +206,55 @@ impl AppState {
         supervisor_reason: &str,
         timecode: &TimecodeStatus,
     ) {
+        let status_reports = self
+            .status_report
+            .lock()
+            .map(|report| report.reason.clone())
+            .unwrap_or_default();
+        let crash_reports = self
+            .crash_reports
+            .lock()
+            .map(|status| status.reason.clone())
+            .unwrap_or_default();
+        let armed = if armed { "Armed" } else { "Disarmed" };
+        self.set_tray_text(&[
+            (|tray| &tray.armed_item, format!("{armed}: {arming_reason}")),
+            (
+                |tray| &tray.coordinator_item,
+                menu_line("Coordinator", coordinator_reason),
+            ),
+            (
+                |tray| &tray.supervisor_item,
+                menu_line("Resolume", supervisor_reason),
+            ),
+            (
+                |tray| &tray.timecode_item,
+                menu_line("LTC", &timecode.reason),
+            ),
+            (
+                |tray| &tray.timecode_rate_item,
+                menu_line("LTC rate", &timecode.frame_rate_text),
+            ),
+            (
+                |tray| &tray.status_report_item,
+                menu_line("Status reports", &status_reports),
+            ),
+            (
+                |tray| &tray.crash_report_item,
+                menu_line("Crash reports", &crash_reports),
+            ),
+        ]);
+    }
+
+    /// The only place that changes tray text. `set_text` waits for the main
+    /// thread, so the caller must hold no application lock.
+    fn set_tray_text(&self, lines: &[(TrayItem, String)]) {
+        locks::assert_none_held();
         let Some(handles) = self.tray_handles() else {
             return;
         };
-        let _ = handles.armed_item.set_text(format!(
-            "{}: {arming_reason}",
-            if armed { "Armed" } else { "Disarmed" }
-        ));
-        let _ = handles
-            .coordinator_item
-            .set_text(menu_line("Coordinator", coordinator_reason));
-        let _ = handles
-            .supervisor_item
-            .set_text(menu_line("Resolume", supervisor_reason));
-        let _ = handles
-            .timecode_item
-            .set_text(menu_line("LTC", &timecode.reason));
-        let _ = handles
-            .timecode_rate_item
-            .set_text(menu_line("LTC rate", &timecode.frame_rate_text));
-        // Copied first: set_text waits for the main thread, which may want this lock.
-        let status_reason = self
-            .status_report
-            .lock()
-            .map(|report| report.reason.clone());
-        if let Ok(reason) = status_reason {
-            let _ = handles
-                .status_report_item
-                .set_text(menu_line("Status reports", &reason));
-        }
-        if let Ok(status) = self.crash_reports.lock() {
-            let _ = handles
-                .crash_report_item
-                .set_text(menu_line("Crash reports", &status.reason));
+        for (item, text) in lines {
+            let _ = item(&handles).set_text(text);
         }
     }
 
@@ -242,10 +264,7 @@ impl AppState {
     }
 
     fn report_tray_error(&self, error: &str) {
-        let Some(handles) = self.tray_handles() else {
-            return;
-        };
-        let _ = handles.armed_item.set_text(menu_line("Warning", error));
+        self.set_tray_text(&[(|tray| &tray.armed_item, menu_line("Warning", error))]);
     }
 
     fn timecode_status(&self, settings: &AppSettings) -> TimecodeStatus {
@@ -781,6 +800,29 @@ mod tests {
         assert!(!wire.contains("very_secret"));
     }
 
+    fn refresh_tray_of(state: &AppState) {
+        let timecode = TimecodeStatus::disabled();
+        state.refresh_tray(false, "a", "b", "c", &timecode);
+    }
+
+    #[test]
+    fn the_tray_is_refreshed_with_no_application_lock_held() {
+        let state = temp_state();
+        refresh_tray_of(&state);
+        state.poll_supervisor(&mut System::new());
+        state.report_tray_error("x");
+        state.apply_override(ArmingOverride::None).unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "an application lock is held")]
+    fn refreshing_the_tray_under_a_lock_is_caught() {
+        let state = temp_state();
+        let _guard = state.night_state.lock().unwrap();
+        refresh_tray_of(&state);
+    }
+
     #[test]
     fn a_disarm_that_cannot_be_saved_still_stops_relaunching() {
         let state = temp_state_that_cannot_save();
@@ -1161,11 +1203,14 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_token_and_an_older_coordinator_are_not_retried_in_a_tight_loop() {
+    fn an_answer_that_will_not_change_is_retried_once_a_minute() {
         for (code, expected) in [
             (401, StatusReportState::TokenRejected),
             (403, StatusReportState::TokenRejected),
             (404, StatusReportState::NotSupported),
+            (400, StatusReportState::Refused),
+            (409, StatusReportState::Refused),
+            (413, StatusReportState::Refused),
         ] {
             let stub = StatusStub::start(Some((code, String::new())));
             let mut reporting = Reporting::to(&stub);
@@ -1175,11 +1220,13 @@ mod tests {
             reporting.run_for(Duration::from_secs(29));
             assert_eq!(stub.count(), 1, "HTTP {code}");
             assert_eq!(reporting.report().state, expected);
+            reporting.run_for(Duration::from_secs(2));
+            assert_eq!(stub.count(), 2, "HTTP {code} is tried again after 60 s");
 
             *stub.answer.lock().unwrap() = received("25");
             reporting.state.settings.lock().unwrap().coordinator_token = Secret::new("smt_new");
             reporting.run_for(status_report::TICK);
-            assert_eq!(stub.count(), 2, "a new token is tried at once");
+            assert_eq!(stub.count(), 3, "a new token is tried at once");
             assert_eq!(reporting.report().state, StatusReportState::Reporting);
         }
     }
