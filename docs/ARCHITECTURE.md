@@ -8,9 +8,9 @@ Everything described here is implemented and unit-tested. None of it has been ob
 
 The Tauri host owns settings, arming state, module lifecycle, and capability derivation. The webview is a local settings and status surface. Users should never need to construct or edit a configuration file.
 
-Four threads run beside the Tauri main thread, plus the coordinator poll and the crash report scanner described under Transport.
+Four threads run beside the Tauri main thread, plus the coordinator poll, the crash report scanner, and the status reporter described under Transport.
 
-- **The supervisor poll thread** wakes every 2 seconds. It reads settings, night state, and the arming override, resolves the arming decision, refreshes the process list, and runs one supervision tick. It also rewrites the four tray status lines. It never holds the tray handle lock while calling into the menu, because `set_text` blocks on the main thread and the main thread is where menu clicks are handled; holding the lock across that call deadlocked the application.
+- **The supervisor poll thread** wakes every 2 seconds. It reads settings, night state, and the arming override, resolves the arming decision, refreshes the process list, and runs one supervision tick. It also rewrites the tray status lines. It never holds the tray handle lock while calling into the menu, because `set_text` blocks on the main thread and the main thread is where menu clicks are handled; holding the lock across that call deadlocked the application.
 - **The audio capture thread** owns the cpal input stream. It has to: a `cpal::Stream` is not `Send`, so it cannot be created on one thread and stored somewhere shared. The thread receives configure, disable, and shutdown commands over a channel, and on a 300 millisecond timeout it retries a stream that failed to open, so an interface that appears later is picked up without operator action.
 - **The status ticker** emits a `timecode-status` event at 10 Hz. The settings window updates the live timecode readout by writing to specific DOM nodes on that event. It must never re-render the page from the tick: a full re-render at 10 Hz would destroy focus and in-progress edits in the settings form.
 - **The device enumeration refresher** rebuilds the audio input list every 2 seconds into a cache. Enumeration is done off the main thread because it can block. Until the first enumeration completes, the cache reports "not enumerated yet" rather than an empty list, so a configured device is never called missing merely because nothing has been listed.
@@ -22,7 +22,7 @@ Modules implement independent observation concerns:
 - `process.supervise` observes a configured local process and, when armed, may launch it if absent. It never kills or forcibly restarts the application.
 - `timecode.ltc.observe` captures and decodes LTC from a configured local audio input. It reports input evidence only, not application-consumption evidence.
 
-The application derives capability candidates from complete configuration. Actual advertisement will also require a successful runtime probe and controller connection. Disabled, incomplete, unavailable, and unobserved states must not be collapsed into one state.
+The application derives capability candidates from complete configuration. A status report advertises a candidate only when its module was also seen working: supervision when the application path exists and no process matches by name only, timecode observation while audio arrives from the input. Disabled, incomplete, unavailable, and unobserved states must not be collapsed into one state.
 
 ## Arming
 
@@ -58,7 +58,7 @@ On load, a file that will not parse, or that parses into values that fail valida
 
 ## Transport
 
-The companion reads Show Night from the coordinator and sends it one kind of report: Resolume crash reports.
+The companion reads Show Night from the coordinator and sends it two kinds of report: its own status and Resolume crash reports. Every connection is outbound. The coordinator sends no commands, and nothing in the companion listens on the network.
 
 A fifth thread polls `GET /api/v1/night/session` on the configured address every 2 seconds, with a 3 second timeout. The route is open to unauthenticated reads, so this poll sends no credential. `session.state` maps one to one onto the companion's night states; a state the companion does not recognise is a failed poll, never a guess. The poll runs on its own thread so a slow coordinator cannot delay a supervision tick.
 
@@ -74,18 +74,30 @@ Answers are classified by the coordinator's contract. 200 and 201 mean stored (2
 
 Disabled, not configured (no address or no token), not available on this platform, watching, token rejected, coordinator unreachable, and folder unreadable are distinct states in the tray and the settings window.
 
-Registration, health, capability advertisement, and other observation reporting are not implemented. They need an enrollment model and explicit schemas in the core repository, and the domain model here must not depend on MQTT topics or any single broker library when they arrive.
+### Status reports
+
+A seventh thread, in `status_report.rs`, sends the companion's status to `POST /api/v1/companion-status` with the same token as crash reports. It looks for work every 250 milliseconds and sends at the interval the coordinator's last answer stated (5 seconds until the first answer, limited to 1 to 60), and within about a second of a change. The frame age and numbers inside a reason do not count as a change. It has its own thread and holds no application lock during a request, so a slow coordinator cannot delay supervision, the Show Night poll, or audio capture. The request timeout is at most half the interval and never over 3 seconds.
+
+The body is built from the same snapshot the window shows, by a pure function that maps every state to the coordinator's word explicitly. Nothing is queued: each attempt sends the status of that moment. Quitting sends nothing, because the coordinator already notices silence.
+
+Not configured, connecting, reporting, token rejected, not supported (404 from an older coordinator), refused, coordinator error, and coordinator unreachable are distinct states. A rejected token, an unsupported route, and a refused status wait 60 seconds before the next attempt, or until the address, token, or companion name changes. Other failures are retried at the normal interval. Redirects are not followed, because a redirected POST becomes a GET that this route also answers with 200.
+
+Registration is not implemented. It needs an enrollment model in the core repository, and the domain model here must not depend on MQTT topics or any single broker library when it arrives.
 
 ### Expected LTC frame rate
 
-The coordinator holds the show's LTC rate in `audio.settings.ltcFrameRate`, but `GET /api/v1/config/audio.settings` requires the `config:write` scope. A companion should not hold a credential that can change show configuration, so the expected rate stays unobserved until the core repository offers a read the companion can use.
+The coordinator holds the show's LTC rate in `audio.settings.ltcFrameRate`, which needs a scope a companion must not hold. The answer to a status report carries the rate instead, or says that none is set or that it could not be read. The show's timecode is non-drop at every rate, so its 29.97 is the detected `29.97-ndf`.
+
+The comparison needs a lock and a detected rate. Without them, or without the show's rate, the companion says why it cannot compare and never reports a mismatch.
+
+When status reports stop getting through, the last rate is kept and marked as last known. A saved show rate seldom changes, and dropping it would hide a mismatch exactly while the coordinator is down. This follows the same rule as the held Show Night state. Changing the address or removing the token forgets it, and it is never written to disk.
 
 ## Accepted design decisions
 
 These were decided deliberately. Reopening them should be a decision, not a drive-by change.
 
 - **LTC frame rate is detected from the wire and never configured locally.** There is no frame rate setting and there should not be one. An operator-entered rate would be one more thing to get wrong, and the wire already carries the answer.
-- **The expected frame rate stays explicitly unobserved until the coordinator offers a read the companion can use.** The companion can detect what it is receiving, but it has no trustworthy statement of what it should be receiving. So it reports the comparison as "unknown, expected rate unobserved" rather than comparing against a guess. A mismatch will be reported when, and only when, the coordinator publishes the show's configured rate.
+- **The expected frame rate comes only from the coordinator.** The companion can detect what it is receiving, but only the coordinator can say what it should be receiving. Until the coordinator has given a rate, the companion says it cannot compare rather than comparing against a guess.
 - **Supervision retries forever, with backoff capped at 60 seconds.** A companion that gave up after some number of attempts would be silently absent on the night it was needed. Backoff bounds the damage of a persistent failure without ever ending the attempt.
 - **There is no kill, stop, or forced-restart control.** Supervision starts what is absent. It does not take anything away from an operator who is using it.
 - **A lost coordinator holds the last observed night state.** Disarming on a coordinator outage would stop supervision exactly when the control plane is down, which contradicts the rule that a running show survives coordinator loss. A coordinator that has never answered still resolves to unknown and disarmed.

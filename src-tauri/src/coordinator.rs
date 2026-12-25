@@ -120,6 +120,65 @@ pub fn normalize_base_url(configured_url: &str) -> String {
         .to_string()
 }
 
+/// Maps a companion name onto the contract's `[A-Za-z0-9._-]{1,64}`.
+pub fn normalize_companion_id(name: &str) -> String {
+    let mut id = String::new();
+    for character in name.trim().chars() {
+        let mapped = if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+            character
+        } else {
+            '-'
+        };
+        if mapped == '-' && id.ends_with('-') {
+            continue;
+        }
+        id.push(mapped);
+    }
+    let id: String = id.trim_matches('-').chars().take(64).collect();
+    let id = id.trim_end_matches('-').to_string();
+    if id.is_empty() {
+        "companion".into()
+    } else {
+        id
+    }
+}
+
+/// What an answer to one of the companion's own reports means. The routes agree
+/// on these; each caller decides what any other code means for it.
+#[derive(Debug, Eq, PartialEq)]
+pub enum AnswerClass {
+    Accepted,
+    Refused(&'static str),
+    TokenRejected,
+    Other(u16),
+}
+
+pub fn classify_answer(code: u16) -> AnswerClass {
+    match code {
+        200 | 201 => AnswerClass::Accepted,
+        400 => AnswerClass::Refused("the coordinator refused it as invalid"),
+        413 => AnswerClass::Refused("the coordinator refused it as too large"),
+        401 | 403 => AnswerClass::TokenRejected,
+        other => AnswerClass::Other(other),
+    }
+}
+
+/// Sends a JSON body with the companion token. Any HTTP answer is `Ok`; `Err`
+/// says why there was no answer.
+pub fn send_with_token(
+    request: ureq::Request,
+    token: &str,
+    body: impl Serialize,
+) -> Result<ureq::Response, String> {
+    match request
+        .set("Authorization", &format!("Bearer {token}"))
+        .send_json(body)
+    {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
+        Err(error @ ureq::Error::Transport(_)) => Err(describe_error(error)),
+    }
+}
+
 #[derive(Deserialize)]
 struct NightSessionResponse {
     session: NightSessionBody,
@@ -226,6 +285,19 @@ mod tests {
         assert_eq!(normalize_base_url(" http://h:8080/ "), "http://h:8080");
         assert_eq!(normalize_base_url("http://h:8080/api/v1/"), "http://h:8080");
         assert_eq!(normalize_base_url(""), "");
+    }
+
+    #[test]
+    fn companion_names_map_onto_the_contract_character_set() {
+        assert_eq!(
+            normalize_companion_id("ShowMesh Companion"),
+            "ShowMesh-Companion"
+        );
+        assert_eq!(normalize_companion_id("  Booth / Mac #2  "), "Booth-Mac-2");
+        assert_eq!(normalize_companion_id("render.node_01"), "render.node_01");
+        assert_eq!(normalize_companion_id("###"), "companion");
+        assert_eq!(normalize_companion_id(&"x".repeat(80)).len(), 64);
+        assert_eq!(normalize_companion_id("Café"), "Caf");
     }
 
     #[test]

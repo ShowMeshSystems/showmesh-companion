@@ -17,6 +17,8 @@ pub(crate) struct TrayHandles {
     pub coordinator_item: MenuItem<Wry>,
     pub supervisor_item: MenuItem<Wry>,
     pub timecode_item: MenuItem<Wry>,
+    pub timecode_rate_item: MenuItem<Wry>,
+    pub status_report_item: MenuItem<Wry>,
     pub crash_report_item: MenuItem<Wry>,
 }
 
@@ -46,6 +48,20 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<TrayHandles> {
         app,
         "timecode-state",
         "Reading LTC observation state…",
+        false,
+        None::<&str>,
+    )?;
+    let timecode_rate_item = MenuItem::with_id(
+        app,
+        "timecode-rate-state",
+        "Reading LTC rate comparison…",
+        false,
+        None::<&str>,
+    )?;
+    let status_report_item = MenuItem::with_id(
+        app,
+        "status-report-state",
+        "Reading status report state…",
         false,
         None::<&str>,
     )?;
@@ -95,6 +111,8 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<TrayHandles> {
             &coordinator_item,
             &supervisor_item,
             &timecode_item,
+            &timecode_rate_item,
+            &status_report_item,
             &crash_report_item,
             &PredefinedMenuItem::separator(app)?,
             &open_settings_item,
@@ -128,6 +146,8 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<TrayHandles> {
         coordinator_item,
         supervisor_item,
         timecode_item,
+        timecode_rate_item,
+        status_report_item,
         crash_report_item,
     })
 }

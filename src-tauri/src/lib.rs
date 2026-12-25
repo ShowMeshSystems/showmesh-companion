@@ -8,6 +8,7 @@ mod crash_reports;
 mod ltc;
 mod settings;
 mod state;
+mod status_report;
 mod supervisor;
 mod timecode;
 mod tray;
@@ -23,6 +24,7 @@ use crash_reports::{CrashReportStatus, CrashReporter, UploadConfig};
 use serde::Serialize;
 use settings::{AppSettings, Secret, SettingsStore, TimecodeSettings};
 use state::StateStore;
+use status_report::{StatusReport, StatusReporter, Target};
 use supervisor::{SupervisionState, SupervisorStatus};
 use sysinfo::System;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -35,6 +37,7 @@ const DEVICE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const TIMECODE_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const TIMECODE_STATUS_EVENT: &str = "timecode-status";
 const SNAPSHOT_EVENT: &str = "app-snapshot";
+const STATUS_REPORT_EVENT: &str = "status-report";
 const CRASH_REPORT_FIRST_SCAN_DELAY: Duration = Duration::from_secs(5);
 
 struct AppState {
@@ -51,6 +54,7 @@ struct AppState {
     device_cache: Arc<audio_devices::DeviceCache>,
     capture: CaptureManager,
     crash_reports: Mutex<CrashReportStatus>,
+    status_report: Mutex<StatusReport>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +72,7 @@ struct AppSnapshot {
     settings_notice: Option<String>,
     coordinator_token_set: bool,
     crash_reports: CrashReportStatus,
+    status_report: StatusReport,
 }
 
 impl AppState {
@@ -104,7 +109,12 @@ impl AppState {
             .lock()
             .map_err(|_| "supervisor lock is poisoned")?
             .clone();
-        let timecode = self.timecode_status(&settings.timecode);
+        let timecode = self.timecode_status(&settings);
+        let status_report = self
+            .status_report
+            .lock()
+            .map_err(|_| "status-report lock is poisoned")?
+            .clone();
         let coordinator = self
             .coordinator
             .lock()
@@ -129,6 +139,7 @@ impl AppState {
             settings_notice,
             coordinator_token_set,
             crash_reports,
+            status_report,
         })
     }
 
@@ -163,14 +174,14 @@ impl AppState {
             &runtime,
             Instant::now(),
         );
-        let timecode = self.timecode_status(&settings.timecode);
+        let timecode = self.timecode_status(&settings);
         let coordinator_reason = self.coordinator_reason();
         self.refresh_tray(
             decision.armed,
             &decision.reason,
             &coordinator_reason,
             &status.reason,
-            &timecode.reason,
+            &timecode,
         );
 
         if let Ok(mut guard) = self.supervision_runtime.lock() {
@@ -187,7 +198,7 @@ impl AppState {
         arming_reason: &str,
         coordinator_reason: &str,
         supervisor_reason: &str,
-        timecode_reason: &str,
+        timecode: &TimecodeStatus,
     ) {
         let Some(handles) = self.tray_handles() else {
             return;
@@ -204,7 +215,20 @@ impl AppState {
             .set_text(menu_line("Resolume", supervisor_reason));
         let _ = handles
             .timecode_item
-            .set_text(menu_line("LTC", timecode_reason));
+            .set_text(menu_line("LTC", &timecode.reason));
+        let _ = handles
+            .timecode_rate_item
+            .set_text(menu_line("LTC rate", &timecode.frame_rate_text));
+        // Copied first: set_text waits for the main thread, which may want this lock.
+        let status_reason = self
+            .status_report
+            .lock()
+            .map(|report| report.reason.clone());
+        if let Ok(reason) = status_reason {
+            let _ = handles
+                .status_report_item
+                .set_text(menu_line("Status reports", &reason));
+        }
         if let Ok(status) = self.crash_reports.lock() {
             let _ = handles
                 .crash_report_item
@@ -224,11 +248,19 @@ impl AppState {
         let _ = handles.armed_item.set_text(menu_line("Warning", error));
     }
 
-    fn timecode_status(&self, settings: &TimecodeSettings) -> TimecodeStatus {
-        let settings_status =
-            TimecodeStatus::from_settings(settings, self.device_cache.devices().as_deref());
+    fn timecode_status(&self, settings: &AppSettings) -> TimecodeStatus {
+        let settings_status = TimecodeStatus::from_settings(
+            &settings.timecode,
+            self.device_cache.devices().as_deref(),
+        );
         let observation = self.capture.observation();
+        let expected = self
+            .status_report
+            .lock()
+            .map(|report| report.expected_rate(&settings.coordinator_url))
+            .unwrap_or_default();
         TimecodeStatus::combine(settings_status, Some(&observation), capture::now_ms())
+            .with_expected_rate(expected)
     }
 
     fn reconfigure_capture(&self, settings: &TimecodeSettings) {
@@ -254,7 +286,7 @@ impl AppState {
                 &snapshot.arming_reason,
                 &snapshot.coordinator.reason,
                 &snapshot.supervisor.reason,
-                &snapshot.timecode.reason,
+                &snapshot.timecode,
             );
         }
         match saved {
@@ -332,7 +364,7 @@ impl AppState {
             enabled: settings.crash_reports.enabled,
             base_url: coordinator::normalize_base_url(&settings.coordinator_url),
             token: settings.coordinator_token.expose().to_string(),
-            companion_id: crash_reports::normalize_companion_id(&settings.companion_name),
+            companion_id: coordinator::normalize_companion_id(&settings.companion_name),
             executable_prefix: crash_reports::executable_prefix(
                 &settings.resolume.application_path,
             ),
@@ -366,6 +398,53 @@ impl AppState {
             || current.last_error != status.last_error;
         *current = status;
         changed
+    }
+
+    fn status_target(&self) -> Option<Target> {
+        let settings = self.settings.lock().ok()?;
+        Some(Target {
+            base_url: coordinator::normalize_base_url(&settings.coordinator_url),
+            token: settings.coordinator_token.expose().to_string(),
+            companion_name: settings.companion_name.clone(),
+        })
+    }
+
+    /// Sends the newest status when one is due. Holds no lock while the
+    /// request runs. Returns true when the reporting state was updated.
+    fn report_status(
+        &self,
+        reporter: &mut StatusReporter,
+        agent: &ureq::Agent,
+        now: Instant,
+    ) -> bool {
+        let Some(target) = self.status_target() else {
+            return false;
+        };
+        let retargeted = reporter.retarget(target.clone());
+        if retargeted {
+            self.publish_status_report(reporter);
+        }
+        let Ok(snapshot) = self.snapshot() else {
+            return retargeted;
+        };
+        let body = status_report::build_body(&snapshot);
+        let Some(timeout) = reporter.due(&body, now) else {
+            return retargeted;
+        };
+        let outcome = status_report::send(agent, &target, &body, timeout);
+        // An answer to settings that changed meanwhile says nothing about the new ones.
+        if self.status_target().as_ref() != Some(&target) {
+            return retargeted;
+        }
+        reporter.record(body, now, outcome, capture::now_ms());
+        self.publish_status_report(reporter);
+        true
+    }
+
+    fn publish_status_report(&self, reporter: &StatusReporter) {
+        if let Ok(mut report) = self.status_report.lock() {
+            *report = reporter.report().clone();
+        }
     }
 
     fn apply_night_state(&self, next: NightSessionState) -> Result<(), String> {
@@ -533,6 +612,7 @@ pub fn run() {
                 device_cache,
                 capture: CaptureManager::start(),
                 crash_reports: Mutex::new(CrashReportStatus::starting()),
+                status_report: Mutex::new(StatusReport::starting()),
             });
 
             app.state::<AppState>()
@@ -552,7 +632,7 @@ pub fn run() {
                 &decision.reason,
                 &app.state::<AppState>().coordinator_reason(),
                 &initial_status.reason,
-                &initial_timecode.reason,
+                &initial_timecode,
             );
 
             if let Some(window) = app.get_webview_window("main") {
@@ -606,6 +686,19 @@ pub fn run() {
                 }
             });
 
+            let status_handle: AppHandle = app.handle().clone();
+            std::thread::spawn(move || {
+                let agent = status_report::http_agent();
+                let mut reporter = StatusReporter::new();
+                loop {
+                    let state = status_handle.state::<AppState>();
+                    if state.report_status(&mut reporter, &agent, Instant::now()) {
+                        let _ = status_handle.emit(STATUS_REPORT_EVENT, reporter.report());
+                    }
+                    std::thread::sleep(status_report::TICK);
+                }
+            });
+
             let timecode_handle: AppHandle = app.handle().clone();
             std::thread::spawn(move || {
                 loop {
@@ -614,7 +707,7 @@ pub fn run() {
                     let Ok(settings) = state.settings.lock() else {
                         continue;
                     };
-                    let timecode = state.timecode_status(&settings.timecode);
+                    let timecode = state.timecode_status(&settings);
                     drop(settings);
                     let _ = timecode_handle.emit(TIMECODE_STATUS_EVENT, timecode);
                 }
@@ -659,6 +752,7 @@ mod tests {
             device_cache: Arc::new(audio_devices::DeviceCache::new()),
             capture: CaptureManager::start(),
             crash_reports: Mutex::new(CrashReportStatus::starting()),
+            status_report: Mutex::new(StatusReport::starting()),
         }
     }
 
@@ -889,5 +983,287 @@ mod tests {
             state.state_store.load().unwrap(),
             ArmingOverride::ArmUntilNightEnds
         );
+    }
+    /// A coordinator stub that keeps every request and gives the current
+    /// answer. `None` closes the connection without answering.
+    struct StatusStub {
+        address: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        answer: Arc<Mutex<Option<(u16, String)>>>,
+    }
+
+    impl StatusStub {
+        fn start(answer: Option<(u16, String)>) -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let stub = Self {
+                address: format!("http://{}", listener.local_addr().unwrap()),
+                requests: Arc::default(),
+                answer: Arc::new(Mutex::new(answer)),
+            };
+            let (requests, answer) = (Arc::clone(&stub.requests), Arc::clone(&stub.answer));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut reader = BufReader::new(stream.unwrap());
+                    let (mut request, mut length) = (String::new(), 0);
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        request.push_str(&line);
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    request.push_str(&String::from_utf8(body).unwrap());
+                    requests.lock().unwrap().push(request);
+                    if let Some((code, body)) = answer.lock().unwrap().clone() {
+                        let _ = write!(
+                            reader.get_mut(),
+                            "HTTP/1.1 {code} Stub\r\nLocation: /elsewhere\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                }
+            });
+            stub
+        }
+
+        fn count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+
+        fn last_body(&self) -> serde_json::Value {
+            let requests = self.requests.lock().unwrap();
+            let (_, body) = requests.last().unwrap().split_once("\r\n\r\n").unwrap();
+            serde_json::from_str(body).unwrap()
+        }
+    }
+
+    fn received(rate: &str) -> Option<(u16, String)> {
+        Some((
+            200,
+            format!(
+                r#"{{"serverTime":"2026-12-24T18:00:00Z","reportIntervalSeconds":5,"notReportingAfterSeconds":15,"showTimecode":{{"state":"set","frameRate":"{rate}"}}}}"#
+            ),
+        ))
+    }
+
+    /// Drives the reporter with a made-up clock, one tick at a time.
+    struct Reporting {
+        state: AppState,
+        reporter: StatusReporter,
+        agent: ureq::Agent,
+        now: Instant,
+    }
+
+    impl Reporting {
+        fn to(stub: &StatusStub) -> Self {
+            let state = temp_state();
+            {
+                let mut settings = state.settings.lock().unwrap();
+                settings.coordinator_url = stub.address.clone();
+                settings.coordinator_token = Secret::new("smt_very_secret");
+            }
+            Self {
+                state,
+                reporter: StatusReporter::new(),
+                agent: status_report::http_agent(),
+                now: Instant::now(),
+            }
+        }
+
+        fn run_for(&mut self, duration: Duration) {
+            let end = self.now + duration;
+            while self.now < end {
+                self.state
+                    .report_status(&mut self.reporter, &self.agent, self.now);
+                self.now += status_report::TICK;
+            }
+        }
+
+        fn report(&self) -> StatusReport {
+            self.state.status_report.lock().unwrap().clone()
+        }
+    }
+
+    use status_report::StatusReportState;
+
+    #[test]
+    fn a_status_is_sent_at_the_coordinators_interval_with_the_token() {
+        let stub = StatusStub::start(received("25"));
+        let mut reporting = Reporting::to(&stub);
+
+        reporting.run_for(Duration::from_secs(20));
+
+        assert_eq!(stub.count(), 4);
+        let request = stub.requests.lock().unwrap()[0].clone();
+        assert!(request.starts_with("POST /api/v1/companion-status "));
+        assert!(request.contains("Authorization: Bearer smt_very_secret"));
+        assert!(!stub.last_body().to_string().contains("very_secret"));
+        assert_eq!(reporting.report().state, StatusReportState::Reporting);
+        let wire = serde_json::to_string(&reporting.state.snapshot().unwrap()).unwrap();
+        assert!(!wire.contains("very_secret"));
+    }
+
+    #[test]
+    fn a_change_is_sent_soon_but_not_more_than_once_a_second() {
+        let stub = StatusStub::start(received("25"));
+        let mut reporting = Reporting::to(&stub);
+        reporting.run_for(Duration::from_secs(2));
+        assert_eq!(stub.count(), 1);
+
+        reporting.state.settings.lock().unwrap().arming_policy = arming::ArmingPolicy::AlwaysArmed;
+        reporting.run_for(status_report::TICK);
+        assert_eq!(stub.count(), 2);
+        assert_eq!(stub.last_body()["arming"]["armed"], true);
+
+        for tick in 0..12 {
+            reporting.state.settings.lock().unwrap().arming_policy = if tick % 2 == 0 {
+                arming::ArmingPolicy::AlwaysDisarmed
+            } else {
+                arming::ArmingPolicy::AlwaysArmed
+            };
+            reporting.run_for(status_report::TICK);
+        }
+        assert!(stub.count() <= 5, "{} requests", stub.count());
+    }
+
+    #[test]
+    fn after_an_outage_only_the_newest_status_is_sent() {
+        let stub = StatusStub::start(received("25"));
+        let mut reporting = Reporting::to(&stub);
+        reporting.run_for(Duration::from_secs(1));
+
+        *stub.answer.lock().unwrap() = None;
+        for name in ["First", "Second", "Third"] {
+            reporting.state.settings.lock().unwrap().companion_name = name.into();
+            reporting.run_for(Duration::from_secs(1));
+        }
+        assert_eq!(
+            reporting.report().state,
+            StatusReportState::CoordinatorUnreachable
+        );
+        reporting.state.supervisor.lock().unwrap().reason = "newest".into();
+        let during = stub.count();
+
+        *stub.answer.lock().unwrap() = received("25");
+        reporting.run_for(Duration::from_secs(5));
+
+        assert_eq!(stub.count(), during + 1);
+        assert_eq!(stub.last_body()["name"], "Third");
+        assert_eq!(stub.last_body()["resolumeSupervision"]["reason"], "newest");
+        assert_eq!(reporting.report().state, StatusReportState::Reporting);
+    }
+
+    #[test]
+    fn a_rejected_token_and_an_older_coordinator_are_not_retried_in_a_tight_loop() {
+        for (code, expected) in [
+            (401, StatusReportState::TokenRejected),
+            (403, StatusReportState::TokenRejected),
+            (404, StatusReportState::NotSupported),
+        ] {
+            let stub = StatusStub::start(Some((code, String::new())));
+            let mut reporting = Reporting::to(&stub);
+            reporting.run_for(Duration::from_secs(30));
+            reporting.state.settings.lock().unwrap().arming_policy =
+                arming::ArmingPolicy::AlwaysArmed;
+            reporting.run_for(Duration::from_secs(29));
+            assert_eq!(stub.count(), 1, "HTTP {code}");
+            assert_eq!(reporting.report().state, expected);
+
+            *stub.answer.lock().unwrap() = received("25");
+            reporting.state.settings.lock().unwrap().coordinator_token = Secret::new("smt_new");
+            reporting.run_for(status_report::TICK);
+            assert_eq!(stub.count(), 2, "a new token is tried at once");
+            assert_eq!(reporting.report().state, StatusReportState::Reporting);
+        }
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_and_not_taken_as_received() {
+        let stub = StatusStub::start(Some((301, String::new())));
+        let mut reporting = Reporting::to(&stub);
+        reporting.run_for(status_report::TICK);
+        assert_eq!(stub.count(), 1);
+        assert_eq!(
+            reporting.report().state,
+            StatusReportState::CoordinatorError
+        );
+    }
+
+    #[test]
+    fn a_coordinator_that_never_answers_holds_nothing_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stub = StatusStub {
+            address: format!("http://{}", listener.local_addr().unwrap()),
+            requests: Arc::default(),
+            answer: Arc::default(),
+        };
+        let mut reporting = Reporting::to(&stub);
+        let state = &reporting.state;
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let sending = scope.spawn(|| {
+                state.report_status(&mut reporting.reporter, &reporting.agent, started);
+                started.elapsed()
+            });
+            let connection = listener.accept().unwrap();
+            state.snapshot().unwrap();
+            state.poll_supervisor(&mut System::new());
+            state
+                .apply_override(ArmingOverride::DisarmUntilNextNight)
+                .unwrap();
+            assert!(!sending.is_finished(), "the request was still waiting");
+            assert!(sending.join().unwrap() < Duration::from_secs(5));
+            drop(connection);
+        });
+        assert_eq!(
+            reporting.report().state,
+            StatusReportState::CoordinatorUnreachable
+        );
+    }
+
+    /// Run against a disposable coordinator with
+    /// `SHOWMESH_TEST_COORDINATOR_URL=... SHOWMESH_TEST_COMPANION_TOKEN=... cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn reports_to_a_running_coordinator() {
+        let variable = |name| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        let state = temp_state();
+        {
+            let mut settings = state.settings.lock().unwrap();
+            settings.companion_name = "Bench Companion".into();
+            settings.coordinator_url = variable("SHOWMESH_TEST_COORDINATOR_URL");
+            settings.coordinator_token = Secret::new(variable("SHOWMESH_TEST_COMPANION_TOKEN"));
+        }
+        let agent = status_report::http_agent();
+        state.report_status(&mut StatusReporter::new(), &agent, Instant::now());
+
+        let report = state.status_report.lock().unwrap().clone();
+        assert_eq!(
+            report.state,
+            StatusReportState::Reporting,
+            "{}",
+            report.reason
+        );
+        println!("{}", state.snapshot().unwrap().timecode.frame_rate_text);
+    }
+
+    #[test]
+    fn a_new_address_drops_the_old_shows_rate_at_once() {
+        let stub = StatusStub::start(received("25"));
+        let mut reporting = Reporting::to(&stub);
+        reporting.run_for(status_report::TICK);
+        let text = |state: &AppState| state.snapshot().unwrap().timecode.frame_rate_text;
+        assert!(text(&reporting.state).contains("no timecode is being read"));
+
+        reporting.state.settings.lock().unwrap().coordinator_url = "http://other:8080".into();
+
+        assert!(text(&reporting.state).contains("has not given the show's rate"));
     }
 }
