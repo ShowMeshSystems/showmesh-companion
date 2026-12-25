@@ -299,3 +299,51 @@ fn the_timeout_is_always_shorter_than_the_interval() {
         assert!(reporter.interval >= Duration::from_secs(1));
     }
 }
+
+#[test]
+fn only_a_real_change_is_sent_before_the_interval() {
+    let mut first = snapshot();
+    first.timecode.state = TimecodeState::NoLock;
+    first.timecode.frame_age_ms = Some(40);
+    first.arming_reason = "Held for 9 s.".into();
+    first.supervisor.reason = "Waiting after 9 failure(s).".into();
+    first.timecode.reason = "Observed level: 0.0100.".into();
+    let start = Instant::now();
+    let mut reporter = StatusReporter::new();
+    reporter.retarget(target("http://one:8080", "a"));
+    reporter.record(
+        build_body(&first),
+        start,
+        received(ExpectedFrameRate::NotSet),
+        1,
+    );
+    type Edit<'a> = &'a dyn Fn(&mut AppSnapshot);
+    let due = |edit: Edit, seconds| {
+        let mut next = snapshot();
+        next.timecode = first.timecode.clone();
+        next.arming_reason = first.arming_reason.clone();
+        next.supervisor.reason = first.supervisor.reason.clone();
+        edit(&mut next);
+        let now = start + Duration::from_secs(seconds);
+        reporter.due(&build_body(&next), now).is_some()
+    };
+
+    let moving: [(&str, Edit); 4] = [
+        ("frame age", &|s| s.timecode.frame_age_ms = Some(2_040)),
+        ("arming reason", &|s| {
+            s.arming_reason = "Held for 10 s.".into()
+        }),
+        ("supervision reason", &|s| {
+            s.supervisor.reason = "Waiting after 10 failure(s).".into()
+        }),
+        ("timecode reason", &|s| {
+            s.timecode.reason = "Observed level: 0.2345.".into()
+        }),
+    ];
+    for (what, edit) in moving {
+        assert!(!due(edit, 4), "{what} alone was sent early");
+        assert!(due(edit, 5), "{what} stopped the regular report");
+    }
+    assert!(due(&|s| s.timecode.state = TimecodeState::Locked, 1));
+    assert!(due(&|s| s.arming_reason = "Held.".into(), 1));
+}

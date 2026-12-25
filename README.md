@@ -54,6 +54,8 @@ The companion sends its status to `POST /api/v1/companion-status` every few seco
 
 Each answer carries the show's timecode rate. The tray and the settings window then say `Match`, `Mismatch`, or `Cannot compare` with the reason, such as no rate being set for the show or no timecode being read here. The show's timecode is non-drop, so 29.97 drop-frame does not match a show rate of 29.97.
 
+Neither the companion nor the coordinator knows 23.976 as a rate. The detector picks the nearest of 24, 25, 29.97 and 30 and accepts anything within 0.5 percent of it. Timecode running at 23.976 is therefore detected as 24 and shows a match against a 24 show, so a match does not rule out 23.976.
+
 If reports stop getting through, the last rate the coordinator gave stays in use, marked `(last known)`. A new address or a removed token forgets it.
 
 If the coordinator cannot be reached, the companion keeps trying at the same interval and sends only its newest status. A rejected token, a refused status, and an older coordinator that does not support status reports are each shown, and tried again once a minute or as soon as the address, token, or companion name changes. Crash reports do not depend on any of this.
@@ -65,6 +67,8 @@ Give each companion its own token. Two computers sharing a token and a companion
 Crash reports go to `POST /api/v1/companion-reports` on the coordinator, which needs a token. Issue one on the coordinator for a machine principal with the `companion` role, which can send this companion's reports and nothing else, then paste it into the Coordinator token field. Uploading needs a coordinator address, a token, and the Crash reports switch on; with any of those missing the module says which.
 
 The token is saved in `settings.json`, which is written readable only by the current user. It is never sent to the settings window: the window only learns whether one is saved, and leaving the field blank keeps the saved token. To remove it, tick Remove the saved token and save.
+
+The saved token is not tied to an address. If you save a new coordinator address and leave the token field blank, the saved token is sent to the new address with the first status report, about a quarter of a second later. Before switching to a coordinator that should not receive it, tick Remove the saved token or paste the new coordinator's token in the same save.
 
 Uploads are retried on the next scan when the coordinator cannot be reached. A token the coordinator rejects stops the scan and is reported until a new one is saved. A report the coordinator refuses as invalid or too large is not sent again.
 
